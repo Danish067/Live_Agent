@@ -1,0 +1,62 @@
+"""The two ways the agent can speak, behind one setting (ENGINE).
+
+realtime: Gemini Live hears and speaks in one model. Lowest latency, most natural prosody, and the model runs its own
+          turn detection. Less control: one vendor, one voice family, no transcript to edit before it is spoken.
+text:     the same agent, tools and cards with the LLM alone, over typed messages. No voice.
+cascade:  speech-to-text, an LLM and text-to-speech. Each stage is swappable and measurable, and LiveKit's semantic
+          turn detector decides when the visitor has finished (it reads what was said, not only the silence).
+          Costs an extra hop per stage, so it leans on preemptive generation to start the reply early.
+"""
+
+from typing import Any
+
+from google.genai import types
+from livekit.agents import inference
+from livekit.plugins import google, openai, silero
+
+from .config import Settings
+
+
+def session_options(cfg: Settings, vad: silero.VAD) -> dict[str, Any]:
+    """Keyword arguments for AgentSession for the configured engine."""
+    if cfg.engine == "realtime":
+        return {
+            "llm": google.realtime.RealtimeModel(
+                model=cfg.realtime_model,
+                voice=cfg.realtime_voice,
+                language="en-US",
+                # The visitor's transcript too: without it a short "Hi" can come back in another language.
+                input_audio_transcription=types.AudioTranscriptionConfig(language_codes=["en-US"]),
+                api_key=cfg.google_api_key.get_secret_value() if cfg.google_api_key else None,
+                temperature=0.6,
+                # The Live API is served on v1beta; the SDK's default (v1) answers the WebSocket upgrade with 404.
+                api_version="v1beta",
+            ),
+            "vad": vad,
+        }
+
+    llm = openai.LLM(
+        model=cfg.llm_model,
+        base_url=cfg.llm_base_url,
+        api_key=cfg.llm_api_key.get_secret_value() if cfg.llm_api_key else None,
+        temperature=0.5,
+    )
+    if cfg.engine == "text":
+        return {"llm": llm}
+
+    from livekit.plugins.turn_detector.multilingual import MultilingualModel
+
+    return {
+        "stt": inference.STT(model=cfg.cascade_stt, language="en"),
+        "llm": llm,
+        "tts": inference.TTS(model=cfg.cascade_tts),
+        "vad": vad,
+        "turn_handling": {
+            "turn_detection": MultilingualModel(),
+            "endpointing": {"mode": "dynamic", "min_delay": 0.4, "max_delay": 2.5},
+            # Adaptive interruption: decides from what was said whether the visitor really cut in, and resumes the
+            # agent's sentence after a false one (a cough, "mm-hm").
+            "interruption": {"mode": "adaptive", "min_words": 2, "resume_false_interruption": True},
+            "preemptive_generation": {"enabled": True, "preemptive_tts": True},
+        },
+    }
